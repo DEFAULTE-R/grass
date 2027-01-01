@@ -28,6 +28,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
         (GSoC 2012, mentor: Martin Landa)
 """
 
+import csv
 import os
 import locale
 import tempfile
@@ -51,6 +52,7 @@ import wx.lib.scrolledpanel as scrolled
 import grass.script as gs
 from grass.script.utils import decode
 
+from dbmgr.records import read_attribute_records
 from dbmgr.sqlbuilder import SQLBuilderSelect, SQLBuilderUpdate
 from core.gcmd import RunCommand, GException, GError, GMessage, GWarning
 from core.utils import ListOfCatsToRange
@@ -214,12 +216,8 @@ class VirtualAttributeList(
         # stdout can be very large, do not use PIPE, redirect to temp file
         # TODO: more effective way should be implemented...
 
-        # split on field sep breaks if varchar() column contains the
-        # values, so while sticking with ASCII we make it something
-        # highly unlikely to exist naturally.
-        fs = "{_sep_}"
         with tempfile.NamedTemporaryFile(mode="w+b") as outFile:
-            cmdParams = {"quiet": True, "parent": self, "flags": "c", "separator": fs}
+            cmdParams = {"quiet": True, "parent": self, "flags": "c", "format": "csv"}
 
             if sql:
                 cmdParams.update(
@@ -286,69 +284,39 @@ class VirtualAttributeList(
             outFile.seek(0)
 
             enc = GetDbEncoding()
-            first_wrong_encoding = True
-            while True:
-                # os.linesep doesn't work here (MSYS)
-                # not sure what the replace is for?
-                # but we need strip to get rid of the ending newline
-                # which on windows leaves \r in a last empty attribute table cell
-                # and causes error
-                try:
-                    record = (
-                        decode(outFile.readline(), encoding=enc)
-                        .strip()
-                        .replace("\n", "")
-                    )
-                except UnicodeDecodeError:
-                    record = (
-                        outFile.readline()
-                        .decode(encoding=enc, errors="replace")
-                        .strip()
-                        .replace("\n", "")
-                    )
-                    if first_wrong_encoding:
-                        first_wrong_encoding = False
-                        GWarning(
-                            parent=self,
-                            message=_(
-                                "Incorrect encoding {enc} used. Set encoding in GUI "
-                                "Settings or set GRASS_DB_ENCODING variable."
-                            ).format(enc=enc),
+
+            def warn_encoding():
+                GWarning(
+                    parent=self,
+                    message=_(
+                        "Incorrect encoding {enc} used. Set encoding in GUI "
+                        "Settings or set GRASS_DB_ENCODING variable."
+                    ).format(enc=enc),
+                )
+
+            try:
+                for record in read_attribute_records(outFile, enc, warn_encoding):
+                    if len(columns) != len(record):
+                        raise GException(
+                            _(
+                                "Unable to read the table <{table}> from the database due"
+                                " to an inconsistent number of columns in the data"
+                                " transfer. Check row: {row}..."
+                            ).format(table=tableName, row=" | ".join(record[:3]))
                         )
 
-                if not record:
-                    break
+                    self.AddDataRow(i, record, columns, keyId)
 
-                record = record.split(fs)
-                if len(columns) != len(record):
-                    # Assuming there will be always at least one.
-                    last = record[-1]
-                    show_max = 3
-                    if len(record) > show_max:
-                        record = record[:show_max]
-                    # TODO: The real fix here is to use JSON output from v.db.select or
-                    # proper CSV output and real CSV reader here (Python csv and json
-                    # packages).
-                    raise GException(
-                        _(
-                            "Unable to read the table <{table}> from the database due"
-                            " to seemingly inconsistent number of columns in the data"
-                            " transfer."
-                            " Check row: {row}..."
-                            " Likely, a newline character is present in the attribute value"
-                            " starting with: '{value}'"
-                            " Use the v.db.select module to investigate."
-                        ).format(table=tableName, row=" | ".join(record), value=last)
-                    )
-                    self.columns = {}  # because of IsEmpty method
-                    return None
-
-                self.AddDataRow(i, record, columns, keyId)
-
-                i += 1
-                if i >= 100000:
-                    self.log.write(_("Viewing limit: 100000 records."))
-                    break
+                    i += 1
+                    if i >= 100000:
+                        self.log.write(_("Viewing limit: 100000 records."))
+                        break
+            except csv.Error as error:
+                raise GException(
+                    _(
+                        "Unable to read CSV data from the table <{table}>: {error}"
+                    ).format(table=tableName, error=error)
+                ) from error
 
             self.SetItemCount(i)
 
